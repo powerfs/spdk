@@ -8,18 +8,21 @@
  *   落盘布局（每盘 MD 区前 32 MiB 内，PPL 子区由 sb v2 ext 的 ppl_region_offset/size 描述）：
  *     [PPL super(64B)] [record0(64B)] [record1(64B)] ... [recordN(64B)]
  *
- *   阶段 2 简化策略（正确性优先，性能优化延后）：
- *     - 每条 record 写一个 block_size 对齐的 slot（record 置于 slot 起始 64B，余下清零），
- *       保证单 record 独立 FUA 落盘，无需读改写。
- *     - append = spdk_bdev_write_blocks + spdk_bdev_flush_blocks（等价 FUA，bdev 无关）。
- *     - commit = 更新 super.commit_seq + 写 super slot + FUA。
- *     - 日志槽位按 block_size 步进，最大 record 数 = region_size / block_size。
- *       4 MiB / 512B = 8192；4 MiB / 4096B = 1024（阶段 2 测试足够）。
- *     - 满一轮后回收已 commit 的 slot（head 前进）。
+ *   v2 紧凑打包格式（super.version=2，本实现默认）：
+ *     - block 0 = super；record 区从 block 1 起，按 64B 步进紧凑排列。
+ *     - record 区容量 = (region_size - block_size) / 64 条 record。
+ *       4 MiB / 64B = 65536（block_size=512 时 65528；block_size=4096 时 65408）。
+ *     - append：组内 K 条 record 在共享 batch_buf 内拼装，1 次 write_blocks（block 对齐范围）
+ *       + 1 次 flush_blocks（等价 FUA，bdev 无关）；无 per-entry write，从根本上消除 v1 的 UAF。
+ *     - 回卷：若组内 record 范围跨越 max_records，拆为 head/tail 两段 write，1 次 region 级 flush。
+ *     - commit = 更新 super.commit_seq + 写 super（block 0）+ FUA，与 v1 一致。
+ *     - 满一轮且无 in-flight 时回收 tail_record_idx=0；seq 由 super.next_seq 单调分配，与位置解耦。
  *     - backpressure（issue #14）：日志满且有 in-flight 未 commit 时，append 请求入队等待，
  *       commit 释放 slot 后自动唤醒重发，不再降级写无 PPL 保护。
- *     - 并发安全：slot / seq 在 append_record 入口同步预占，避免异步写完成前并发 append 拿到相同 slot。
- *   TODO（后续阶段）：按 64B 紧凑打包 record + 整块缓存批量 FUA，降低写放大。
+ *     - 并发安全：record_idx / seq 在 gc_append 入口同步预占（slot_lock），避免并发 append 拿到相同位置。
+ *
+ *   v1 兼容：replay 扫描器仍可读 v1 盘（super.version=1，block_size 步进扫描）；
+ *     若 v1 replay 干净（无未 commit record），自动升级为 v2（清零 record 区 + 写 v2 super）。
  */
 
 #ifndef POWERAID_RAID_COMMON_PPL_H
@@ -37,6 +40,10 @@ extern "C" {
 
 #define POWERAID_RAID_COMMON_PPL_REC_MAGIC    0x504C5052u  /* "PPLR" little-endian */
 #define POWERAID_RAID_COMMON_PPL_SUPER_MAGIC  0x50505352u  /* "PPSR" little-endian */
+
+/* super.version 取值：v1 = block-per-record（replay 兼容）；v2 = 64B 紧凑打包（本实现默认）*/
+#define POWERAID_RAID_COMMON_PPL_SUPER_VERSION_1  1
+#define POWERAID_RAID_COMMON_PPL_SUPER_VERSION_2  2
 
 /* PPL super 大小（与 record 一致，64B）*/
 #define POWERAID_RAID_COMMON_PPL_SUPER_SIZE   64
@@ -79,7 +86,7 @@ SPDK_STATIC_ASSERT(sizeof(struct poweraid_raid_common_ppl_record) ==
  */
 struct poweraid_raid_common_ppl_super {
 	uint32_t	magic;            /* POWERAID_RAID_COMMON_PPL_SUPER_MAGIC */
-	uint32_t	version;          /* 1 */
+	uint32_t	version;          /* POWERAID_RAID_COMMON_PPL_SUPER_VERSION_* */
 	uint64_t	head_seq;         /* 日志中最旧有效 record 的 seq（回收起点）*/
 	uint64_t	tail_seq;         /* 下一条待写 record 的 seq（== next_seq 快照）*/
 	uint64_t	commit_seq;       /* 已 commit 的最大 record seq（commit_seq <= tail_seq）*/
@@ -119,6 +126,10 @@ typedef void (*poweraid_raid_common_ppl_replay_cb)(int status,
 /* data flush 完成回调（group commit 阶段 C1）*/
 typedef void (*poweraid_raid_common_ppl_data_flush_cb)(int status, void *cb_arg);
 
+/* v1→v2 升级完成回调：status==0 成功（盘上已为 v2）；status!=0 失败（盘上仍为 v1）。
+ * 调用方需根据 status 决定是否放行数据面（脏 v1 recovery 路径失败时不应开门）。*/
+typedef void (*poweraid_raid_common_ppl_upgrade_cb)(int status, void *cb_arg);
+
 /* ===== Group Commit 协调器（阶段 C1）=====
  *
  * 三处屏障批合并，不改盘上格式：
@@ -148,8 +159,8 @@ struct poweraid_raid_common_ppl_data_range {
 /* group commit entry：贯穿 append → data_flush → commit 三阶段 */
 struct poweraid_raid_common_ppl_gc_entry {
 	uint64_t			seq;
-	uint32_t			slot;
-	uint64_t			slot_byte_off;
+	uint32_t			record_idx;       /* v2：record 区下标（0-based from block 1）*/
+	uint64_t			record_byte_off;   /* v2：缓存字节偏移（block_size + record_idx*64，相对 region_offset）*/
 	uint64_t			stripe_id;
 	uint64_t			chunk_bitmap;
 	uint64_t			old_data_hash;
@@ -161,9 +172,8 @@ struct poweraid_raid_common_ppl_gc_entry {
 	poweraid_raid_common_ppl_append_cb	append_cb;
 	void				*append_cb_arg;
 	uint64_t			append_enqueue_ticks;
-	bool				append_write_failed;
-	bool				waiting_for_slot;  /* PPL 满，等待 slot 释放 */
-	void				*append_buf;  /* DMA scratch for record write */
+	bool				append_write_failed;  /* 批量写失败时由 flush_cb 传播 */
+	bool				waiting_for_slot;  /* PPL 满，等待 record_idx 释放 */
 
 	/* data flush 阶段 */
 	struct poweraid_raid_common_ppl_data_range	ranges[POWERAID_RAID_COMMON_PPL_GC_MAX_BDEVS];
@@ -196,14 +206,10 @@ struct poweraid_raid_common_ppl_gc {
 	uint32_t				append_pending_count;
 	bool					append_inflight;
 	uint64_t				append_oldest_ticks;
-	/* 已入队但 record 写尚未提交的 entry 数（waiting_for_slot 场景）。
-	 * append flush 组必须等组内所有 record 写都完成后才能发出，
-	 * 否则在无 FUA/flush 能力的盘上 flush 会立即完成并提前释放 append_buf，
-	 * 与仍在途的 record 写形成 UAF（载荷被回收内存覆盖，record 落盘全零，
-	 * 且破坏 record 先于数据持久化的顺序保证）。*/
-	uint32_t				append_unsubmitted_count;
-	/* 已提交但尚未完成的 record 写数量 */
-	uint32_t				append_write_inflight;
+	/* v2：移除 append_unsubmitted_count / append_write_inflight。
+	 * v1 中 per-entry write_blocks 异步完成前 flush 会立即返回导致 UAF，故需双重门控；
+	 * v2 改为批量写后 flush（顺序：write → cb → flush → cb），不再有在途 per-entry 写，
+	 * UAF 不复存在。*/
 
 	/* data flush group */
 	TAILQ_HEAD(, poweraid_raid_common_ppl_gc_entry)	data_flush_pending;
@@ -280,6 +286,29 @@ void poweraid_raid_common_ppl_load_replay(struct poweraid_raid_common_ppl_ctx *c
  * 释放 load_replay 回调返回的 record 数组。
  */
 void poweraid_raid_common_ppl_free_replay_result(struct poweraid_raid_common_ppl_record *records);
+
+/**
+ * 将 v1 盘原地升级为 v2 紧凑打包格式。
+ *
+ * 流程：清零 record 区（block 1..max_slots-1）+ flush → 写 v2 super（重置
+ * head/tail/commit/next/num_records 为 fresh）+ flush。
+ *
+ * 幂等性：若 ctx->super.version 已为 v2，直接 cb(0)（不执行任何盘上操作）。
+ * 仅当 version==1 时执行升级；失败时回退 ctx->super.version=v1 并 cb(status<0)。
+ *
+ * 前置条件：调用方须确保此刻无并发 append/commit（升级期间独占 ppl_ctx）。
+ *   - clean v1 replay 路径：replay 扫描完成、无 uncommitted record，由
+ *     ppl_replay_upgrade_v2 内部调用（replay 期间数据面尚未开门，天然独占）。
+ *   - 脏 v1 recovery 路径：parity_fixup 完成后、数据面开门前调用
+ *     （RESTORING 仍 set，数据面门控关闭，天然独占）。
+ *
+ * 调用方负责根据 cb status 决定后续：
+ *   - clean v1 路径：失败仍以空 replay 结果回调（不阻塞 recovery，下次启动重试）。
+ *   - 脏 v1 路径：失败时不得清 RESTORING（数据面保持关闭，避免 v2 几何写 v1 盘腐化）。
+ */
+void poweraid_raid_common_ppl_upgrade_v2(
+	struct poweraid_raid_common_ppl_ctx *ctx,
+	poweraid_raid_common_ppl_upgrade_cb cb, void *cb_arg);
 
 /**
  * 数据块 64-bit hash（写路径与恢复路径共用，保证一致）。

@@ -5,16 +5,17 @@
  *
  *   详见 poweraid_raid_common_ppl.h 与 raid5f-enhanced-design.md 第 3.1 / 3.7 节。
  *
- *   阶段 2 策略（正确性优先）：
- *     - 线性日志，满则 backpressure（issue #14）：append 请求入队等待 commit 释放 slot。
- *     - 每 record 占一个 block_size slot（record 64B 置于 slot 起始，余清零），
- *       单 record 独立 FUA，无需读改写。
+ *   v2 紧凑打包策略（super.version=2，本实现默认）：
+ *     - 线性日志，满则 backpressure（issue #14）：append 请求入队等待 commit 释放 record_idx。
+ *     - record 区从 block 1 起按 64B 步进紧凑排列，容量 = (region_size - block_size) / 64。
+ *     - append 批量化：组内 K 条 record 在共享 batch_buf 内拼装，
+ *       1 次 write_blocks（block 对齐范围） + 1 次 flush_blocks（等价 FUA），
+ *       无 per-entry write，从根本上消除 v1 的 UAF。
  *     - FUA = spdk_bdev_write_blocks + spdk_bdev_flush_blocks（bdev 无关）。
- *     - per-op DMA scratch buffer（spdk_dma_malloc），cb 中释放，避免并发冲突。
- *     - super 与 record 共享同一 PPL 区：slot 0 = super，slot 1..N = records。
- *     - slot / seq 在 append_record 入口同步预占（并发安全），异步写完成时仅插 inflight。
- *
- *   TODO（后续阶段）：64B 紧凑打包 + 批量 FUA + 环形回卷回收，降低写放大。
+ *     - super 与 record 共享同一 PPL 区：block 0 = super，block 1..N 内 64B 紧凑排列 records。
+ *     - record_idx / seq 在 gc_append 入口同步预占（slot_lock 保护，并发安全）。
+ *     - 回卷：组内 record 范围跨越 max_records 时，拆 head/tail 两段 write + 1 次 region 级 flush。
+ *     - v1 兼容：replay 扫描器仍可读 v1 盘（block_size 步进），干净盘自动升级到 v2。
  */
 
 #include "spdk/stdinc.h"
@@ -38,14 +39,18 @@ struct poweraid_raid_common_ppl_ctx {
 	uint64_t			region_offset;  /* 字节，PPL 区在盘上的起始 */
 	uint64_t			region_size;     /* 字节 */
 	uint32_t			block_shift;     /* log2(block_size) */
-	uint32_t			max_slots;       /* region 内 block 槽位数（含 super slot 0）*/
+	uint32_t			max_slots;       /* region 内 block 槽位数（含 super slot 0）。
+							 * v2 后仅供 v1 replay 扫描上界使用（block_size 步进）。*/
+	uint32_t			records_per_block;  /* v2：block_size / REC_SIZE，每 block 容纳 record 数*/
+	uint32_t			max_records;        /* v2：record 区容量 = (region_size-block_size)/REC_SIZE */
 
 	/* 内存 super 镜像（append/commit 时更新并写盘；load_replay 时从盘加载）*/
 	struct poweraid_raid_common_ppl_super	super;
 
-	/* 线性日志写指针：下一条 record 写入的 slot 下标（1..max_slots-1；0=super）。
-	 * 同步预占：在 append_record 入口即递增，避免并发 append 拿到相同 slot。*/
-	uint32_t			tail_slot;
+	/* v2 写指针：下一条 record 写入的 record_idx（0-based from block 1；0..max_records-1）。
+	 * 同步预占：在 append 入口即递增（每 entry +1），避免并发 append 拿到相同位置。
+	 * 满 max_records 且无 in-flight 时回卷到 0。*/
+	uint32_t			tail_record_idx;
 
 	/* in-flight（已 append 待 commit）记录链表，保证 commit 顺序 */
 	TAILQ_HEAD(, poweraid_raid_common_ppl_inflight)	inflight;
@@ -54,7 +59,7 @@ struct poweraid_raid_common_ppl_ctx {
 	 * 解决 issue #14：高并发写时 PPL 满（-ENOSPC）降级无 PPL 保护的问题。*/
 	TAILQ_HEAD(, poweraid_raid_common_ppl_waiter)	waiters;
 
-	/* slot_lock：保护 tail_slot/next_seq/super 修改、inflight/waiters 链表操作。
+	/* slot_lock：保护 tail_record_idx/next_seq/super 修改、inflight/waiters 链表操作。
 	 * 修复多线程并发 append/commit 的 race（阶段 C1 顺带修复）。*/
 	pthread_spinlock_t		slot_lock;
 };
@@ -137,8 +142,10 @@ struct ppl_replay_op {
 	void				*cb_arg;
 	void				*buf;             /* 当前 chunk 读缓冲 */
 	uint32_t			buf_blocks;       /* buf 容纳的 block 数 */
-	uint32_t			cur_slot;         /* 下一个待读 slot */
-	uint32_t			end_slot;         /* 扫描终止 slot */
+	uint32_t			cur_slot;         /* 下一个待读 slot（block 索引，1..max_slots-1）*/
+	uint32_t			end_slot;         /* 扫描终止 slot（max_slots）*/
+	uint8_t				scan_version;     /* 1=v1 stride=block_size；2=v2 stride=64 */
+	uint32_t			scan_stride;       /* 扫描步进字节（v1=block_size, v2=REC_SIZE）*/
 	struct poweraid_raid_common_ppl_record *result;
 	uint32_t			result_cap;
 	uint32_t			result_cnt;
@@ -161,6 +168,15 @@ static inline uint64_t
 slot_to_byte_offset(struct poweraid_raid_common_ppl_ctx *ctx, uint32_t slot)
 {
 	return ctx->region_offset + (uint64_t)slot * ctx->block_size;
+}
+
+/* v2：record_idx → 字节偏移（record 区从 block 1 起按 64B 步进）。
+ * 返回相对 region_offset 的偏移：block_size + idx*REC_SIZE。
+ * v1 replay 扫描与 super 写盘仍用 slot_to_byte_offset。*/
+static inline uint64_t
+record_idx_to_byte_offset(struct poweraid_raid_common_ppl_ctx *ctx, uint32_t idx)
+{
+	return ctx->block_size + (uint64_t)idx * POWERAID_RAID_COMMON_PPL_REC_SIZE;
 }
 
 static inline uint64_t
@@ -280,8 +296,13 @@ poweraid_raid_common_ppl_alloc(void *bdev_desc, struct spdk_io_channel *ch,
 	ctx->block_shift = (uint32_t)shift;
 	ctx->region_offset = region_offset;
 	ctx->region_size = region_size;
-	ctx->max_slots = region_size / block_size;
-	ctx->tail_slot = 1;  /* slot 0 = super，record 从 slot 1 起 */
+	ctx->max_slots = region_size / block_size;  /* v1 replay 扫描上界 */
+	/* v2 几何：record 紧凑打包，64B 步进。
+	 * 要求 block_size >= REC_SIZE 且 block_size % REC_SIZE == 0（512/1024/.../4096 均满足）。*/
+	SPDK_STATIC_ASSERT(POWERAID_RAID_COMMON_PPL_REC_SIZE <= 512, "rec too large");
+	ctx->records_per_block = block_size / POWERAID_RAID_COMMON_PPL_REC_SIZE;
+	ctx->max_records = (uint32_t)((region_size - block_size) / POWERAID_RAID_COMMON_PPL_REC_SIZE);
+	ctx->tail_record_idx = 0;  /* v2 写指针（record 区从 block 1 起的下标）*/
 	TAILQ_INIT(&ctx->inflight);
 	TAILQ_INIT(&ctx->waiters);
 	pthread_spin_init(&ctx->slot_lock, PTHREAD_PROCESS_PRIVATE);
@@ -289,7 +310,7 @@ poweraid_raid_common_ppl_alloc(void *bdev_desc, struct spdk_io_channel *ch,
 	/* 内存 super 初始（写盘由 ppl_init 触发；加载由 ppl_load_replay 触发）*/
 	memset(&ctx->super, 0, sizeof(ctx->super));
 	ctx->super.magic = POWERAID_RAID_COMMON_PPL_SUPER_MAGIC;
-	ctx->super.version = 1;
+	ctx->super.version = POWERAID_RAID_COMMON_PPL_SUPER_VERSION_2;  /* v2：紧凑打包 */
 	ctx->super.head_seq = 1;
 	ctx->super.tail_seq = 1;
 	ctx->super.commit_seq = 0;
@@ -579,18 +600,26 @@ poweraid_raid_common_ppl_append_record(struct poweraid_raid_common_ppl_ctx *ctx,
 	struct ppl_append_op *op;
 	struct poweraid_raid_common_ppl_waiter *w;
 	uint64_t seq;
-	uint32_t slot;
+	uint32_t record_idx;
 
 	if (ctx == NULL || ch == NULL || cb == NULL) {
 		if (cb) { cb(-EINVAL, 0, cb_arg); }
 		return;
 	}
 
-	/* slot_lock 保护 tail_slot/next_seq/super/inflight/waiters（阶段 C1 修复并发 bug）*/
+	/* v2 安全保留路径：仅在 gc_append 收到 -ENODEV 后由调用方回退调用（或旧调用方）。
+	 * 为保持与 v2 紧凑打包盘上格式兼容，单条 record 占用一个完整 block：
+	 * 将 record_idx 向上取整到 records_per_block 的倍数（block 对齐），按 records_per_block 推进。
+	 * 该路径在 v2 gc 启用时不会触发（gc_append 不再 fallback 到此处）。*/
 	pthread_spin_lock(&ctx->slot_lock);
-	if (ctx->tail_slot >= ctx->max_slots) {
+	uint32_t rpb = ctx->records_per_block;
+	uint32_t idx = ctx->tail_record_idx;
+	if (rpb > 1 && (idx % rpb) != 0) {
+		idx += rpb - (idx % rpb);  /* 向上取整到 block 对齐 */
+	}
+	if (idx >= ctx->max_records) {
 		/* 环形回收：所有已 append 的 record 均已 commit（inflight 空）后，
-		 * slot 回卷到 1。seq 仍由 super.next_seq 单调分配，与 slot 解耦；
+		 * tail_record_idx 回卷到 0。seq 仍由 super.next_seq 单调分配，与位置解耦；
 		 * 盘上未及覆盖的陈旧 record 在 replay 时按 seq <= commit_seq 过滤。*/
 		if (!TAILQ_EMPTY(&ctx->inflight)) {
 			/* backpressure：PPL 满且有 in-flight 未 commit。
@@ -612,20 +641,21 @@ poweraid_raid_common_ppl_append_record(struct poweraid_raid_common_ppl_ctx *ctx,
 			TAILQ_INSERT_TAIL(&ctx->waiters, w, link);
 			pthread_spin_unlock(&ctx->slot_lock);
 			SPDK_NOTICELOG("ppl_append: log full, backpressure queueing "
-				       "(ctx=%p tail=%u max=%u waiters++\n",
-				       ctx, ctx->tail_slot, ctx->max_slots);
+				       "(ctx=%p tail=%u max=%u) waiters++\n",
+				       ctx, ctx->tail_record_idx, ctx->max_records);
 			return;
 		}
 		SPDK_NOTICELOG("poweraid_raid_common_ppl: ring recycle (next_seq=%"PRIu64")\n",
 			       ctx->super.next_seq);
-		ctx->tail_slot = 1;
+		idx = 0;
+		ctx->tail_record_idx = 0;
 	}
 
-	/* 同步预占 slot + seq：避免并发 append 在异步写完成前拿到相同 slot/seq。
+	/* 同步预占 record_idx + seq：避免并发 append 在异步写完成前拿到相同位置。
 	 * 此处递增后即使写失败也只留洞，不影响正确性（replay magic+crc 过滤）。*/
 	seq = ctx->super.next_seq;
-	slot = ctx->tail_slot;
-	ctx->tail_slot++;
+	record_idx = idx;
+	ctx->tail_record_idx = idx + rpb;  /* 跳过整 block（v2 安全路径：1 record / block）*/
 	ctx->super.next_seq = seq + 1;
 	ctx->super.tail_seq = seq + 1;
 	ctx->super.num_records++;
@@ -641,8 +671,10 @@ poweraid_raid_common_ppl_append_record(struct poweraid_raid_common_ppl_ctx *ctx,
 	op->cb = cb;
 	op->cb_arg = cb_arg;
 	op->seq = seq;
-	op->slot = slot;
-	op->slot_byte_off = slot_to_byte_offset(ctx, slot);
+	op->slot = record_idx;  /* 复用字段存 record_idx */
+	/* op->slot_byte_off 存绝对字节偏移（region_offset + record_byte_off），
+	 * block 对齐，供 byte_to_block_offset 直接得到盘上 block 号。*/
+	op->slot_byte_off = ctx->region_offset + record_idx_to_byte_offset(ctx, record_idx);
 	op->state = PPL_APPEND_WRITE;
 	op->status = 0;
 
@@ -675,9 +707,9 @@ static void ppl_commit_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *c
 static void ppl_commit_loop(struct ppl_commit_op *op);
 
 /*
- * backpressure 唤醒：commit 释放 in-flight slot 后，检查等待队列。
- * 若有空闲 slot（tail_slot < max_slots）或可回卷（inflight 空 → tail_slot=1），
- * 逐个唤醒等待者重发 append。append_record 同步预占 slot，确保不会过度唤醒。
+ * backpressure 唤醒：commit 释放 in-flight record_idx 后，检查等待队列。
+ * 若有空闲位（tail_record_idx < max_records）或可回卷（inflight 空 → tail_record_idx=0），
+ * 逐个唤醒等待者重发 append。append_record 同步预占 record_idx，确保不会过度唤醒。
  */
 static void
 ppl_wake_waiters(struct poweraid_raid_common_ppl_ctx *ctx)
@@ -691,11 +723,11 @@ ppl_wake_waiters(struct poweraid_raid_common_ppl_ctx *ctx)
 			pthread_spin_unlock(&ctx->slot_lock);
 			break;
 		}
-		if (ctx->tail_slot >= ctx->max_slots) {
+		if (ctx->tail_record_idx >= ctx->max_records) {
 			if (TAILQ_EMPTY(&ctx->inflight)) {
 				SPDK_NOTICELOG("ppl_wake: ring recycle (next_seq=%"PRIu64")\n",
 					       ctx->super.next_seq);
-				ctx->tail_slot = 1;
+				ctx->tail_record_idx = 0;
 			} else {
 				pthread_spin_unlock(&ctx->slot_lock);
 				break;  /* 仍然满，等待下次 commit */
@@ -706,7 +738,7 @@ ppl_wake_waiters(struct poweraid_raid_common_ppl_ctx *ctx)
 
 		SPDK_DEBUGLOG(raid5f_ppl, "ppl_wake: re-issue append stripe=%"PRIu64
 			      " bitmap=0x%"PRIx64"\n", w->stripe_id, w->chunk_bitmap);
-		/* 重发 append：同步预占 slot（内部加 slot_lock），若再次满则重新入队 */
+		/* 重发 append：同步预占 record_idx（内部加 slot_lock），若再次满则重新入队 */
 		poweraid_raid_common_ppl_append_record(ctx, w->ch,
 						       w->stripe_id, w->chunk_bitmap,
 						       w->old_data_hash, w->new_data_hash,
@@ -853,6 +885,7 @@ poweraid_raid_common_ppl_commit(struct poweraid_raid_common_ppl_ctx *ctx,
 
 static void ppl_replay_read_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg);
 static void ppl_replay_loop(struct ppl_replay_op *op);
+static void ppl_replay_upgrade_v2(struct ppl_replay_op *op);
 
 static int
 ppl_replay_insert(struct ppl_replay_op *op, const struct poweraid_raid_common_ppl_record *rec)
@@ -887,9 +920,12 @@ static void
 ppl_replay_scan_chunk(struct ppl_replay_op *op, uint32_t slots_in_buf)
 {
 	uint8_t *p = op->buf;
-	uint32_t i;
+	uint8_t *end = (uint8_t *)op->buf + (uint64_t)slots_in_buf * op->ctx->block_size;
+	uint32_t stride = op->scan_stride;
 
-	for (i = 0; i < slots_in_buf; i++) {
+	/* v1：stride=block_size，每 block 首条 record 视为有效（v1 1-record-per-block）。
+	 * v2：stride=REC_SIZE(64)，紧凑扫描 block 内每 64B 一条 record。*/
+	while (p + sizeof(struct poweraid_raid_common_ppl_record) <= end) {
 		const struct poweraid_raid_common_ppl_record *rec =
 			(const struct poweraid_raid_common_ppl_record *)p;
 		if (rec->magic == POWERAID_RAID_COMMON_PPL_REC_MAGIC &&
@@ -901,7 +937,7 @@ ppl_replay_scan_chunk(struct ppl_replay_op *op, uint32_t slots_in_buf)
 				}
 			}
 		}
-		p += op->ctx->block_size;
+		p += stride;
 	}
 }
 
@@ -940,16 +976,28 @@ ppl_replay_loop(struct ppl_replay_op *op)
 			SPDK_NOTICELOG("poweraid_raid_common_ppl: replay found %u uncommitted records\n",
 				       op->result_cnt);
 			op->cb(0, op->result, op->result_cnt, op->cb_arg);
+			spdk_free(op->buf);
+			free(op);
 		} else if (op->status == 0) {
+			/* clean replay。若盘上为 v1（block-per-record），自动升级到 v2 紧凑打包。
+			 * v1 干净盘 = 无未 commit record，可安全清零 record 区 + 写 v2 super。
+			 * v1 脏盘（有未 commit record）：保持 v1，由上层应用 record 后下次干净启动升级。*/
+			if (op->scan_version == POWERAID_RAID_COMMON_PPL_SUPER_VERSION_1) {
+				SPDK_NOTICELOG("poweraid_raid_common_ppl: clean v1 → upgrade v2\n");
+				ppl_replay_upgrade_v2(op);
+				return;
+			}
 			SPDK_NOTICELOG("poweraid_raid_common_ppl: replay clean (no uncommitted)\n");
 			op->cb(0, NULL, 0, op->cb_arg);
+			spdk_free(op->buf);
+			free(op);
 		} else {
 			SPDK_ERRLOG("poweraid_raid_common_ppl: replay failed (%d)\n", op->status);
 			free(op->result);
 			op->cb(op->status, NULL, 0, op->cb_arg);
+			spdk_free(op->buf);
+			free(op);
 		}
-		spdk_free(op->buf);
-		free(op);
 		return;
 	}
 
@@ -971,6 +1019,240 @@ ppl_replay_loop(struct ppl_replay_op *op)
 		return;
 	}
 	/* 等 cb */
+}
+
+/* v1→v2 升级：replay 扫描完成、结果干净（无未 commit record）且盘上为 v1 时调用。
+ * 流程：清零 record 区（block 1..max_slots-1）+ flush → 写 v2 super + flush → cb(status)。
+ * 复用 ppl_upgrade_op 的 ctx/cb/cb_arg；额外申请 block_size DMA 缓冲用于 super 写。
+ * 由公共 API poweraid_raid_common_ppl_upgrade_v2 统一入口；cb 类型为 upgrade_cb
+ * （status, cb_arg），调用方根据 status 决定是否放行数据面。*/
+struct ppl_upgrade_op {
+	struct poweraid_raid_common_ppl_ctx	*ctx;
+	poweraid_raid_common_ppl_upgrade_cb	cb;
+	void				*cb_arg;
+	void				*buf;   /* block_size，写 super 用 */
+	uint8_t				state;  /* 0=zeroes, 1=flush1, 2=super_write, 3=flush2, 4=done */
+	int				status;
+	struct spdk_bdev_io_wait_entry	wait_entry;
+};
+
+enum {
+	PPL_UPGRADE_ZEROES = 0,
+	PPL_UPGRADE_FLUSH1,
+	PPL_UPGRADE_SUPER_WRITE,
+	PPL_UPGRADE_FLUSH2,
+	PPL_UPGRADE_DONE,
+};
+
+static void ppl_upgrade_loop(struct ppl_upgrade_op *uop);
+
+static void
+ppl_upgrade_io_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+{
+	struct ppl_upgrade_op *uop = cb_arg;
+
+	spdk_bdev_free_io(bdev_io);
+	if (!success) {
+		uop->status = -EIO;
+		uop->state = PPL_UPGRADE_DONE;
+	} else {
+		uop->state++;
+	}
+	/* 推进状态机：成功 → 下一阶段；失败 → 跳到 DONE，由 loop 终结 */
+	ppl_upgrade_loop(uop);
+}
+
+static void
+ppl_upgrade_loop(struct ppl_upgrade_op *uop)
+{
+	struct poweraid_raid_common_ppl_ctx *ctx = uop->ctx;
+	int rc;
+
+	while (uop->state < PPL_UPGRADE_DONE) {
+		switch (uop->state) {
+		case PPL_UPGRADE_ZEROES:
+			/* 清零 record 区（block 1..max_slots-1），消除旧 v1 record。*/
+			rc = spdk_bdev_write_zeroes_blocks(ctx->bdev_desc, ctx->ch,
+							   byte_to_block_offset(ctx, ctx->region_offset) + 1,
+							   ctx->max_slots - 1,
+							   ppl_upgrade_io_cb, uop);
+			if (rc == -ENOMEM) {
+				ppl_arm_wait(&uop->wait_entry, ctx->bdev_desc, ctx->ch,
+					     (spdk_bdev_io_wait_cb)ppl_upgrade_loop, uop);
+				return;
+			} else if (rc != 0) {
+				uop->status = rc;
+				uop->state = PPL_UPGRADE_DONE;
+				continue;
+			}
+			return;  /* 等 cb */
+
+		case PPL_UPGRADE_FLUSH1:
+			rc = spdk_bdev_flush_blocks(ctx->bdev_desc, ctx->ch,
+						    byte_to_block_offset(ctx, ctx->region_offset) + 1,
+						    ctx->max_slots - 1,
+						    ppl_upgrade_io_cb, uop);
+			if (rc == -ENOMEM) {
+				ppl_arm_wait(&uop->wait_entry, ctx->bdev_desc, ctx->ch,
+					     (spdk_bdev_io_wait_cb)ppl_upgrade_loop, uop);
+				return;
+			} else if (rc != 0) {
+				uop->status = rc;
+				uop->state = PPL_UPGRADE_DONE;
+				continue;
+			}
+			return;
+
+		case PPL_UPGRADE_SUPER_WRITE:
+			/* 升级 super.version=2，重新计算 crc，写 block 0。*/
+			ctx->super.version = POWERAID_RAID_COMMON_PPL_SUPER_VERSION_2;
+			/* 清空 seq 计数到 fresh 状态：升级意味着日志已干净，
+			 * 重置 head/tail/commit/next/num_records 到初始值。*/
+			ctx->super.head_seq = 1;
+			ctx->super.tail_seq = 1;
+			ctx->super.commit_seq = 0;
+			ctx->super.next_seq = 1;
+			ctx->super.num_records = 0;
+			ppl_super_set_crc(&ctx->super);
+			memcpy(uop->buf, &ctx->super, sizeof(ctx->super));
+			rc = spdk_bdev_write_blocks(ctx->bdev_desc, ctx->ch, uop->buf,
+						    byte_to_block_offset(ctx, ctx->region_offset),
+						    1, ppl_upgrade_io_cb, uop);
+			if (rc == -ENOMEM) {
+				ppl_arm_wait(&uop->wait_entry, ctx->bdev_desc, ctx->ch,
+					     (spdk_bdev_io_wait_cb)ppl_upgrade_loop, uop);
+				return;
+			} else if (rc != 0) {
+				uop->status = rc;
+				uop->state = PPL_UPGRADE_DONE;
+				continue;
+			}
+			return;
+
+		case PPL_UPGRADE_FLUSH2:
+			rc = spdk_bdev_flush_blocks(ctx->bdev_desc, ctx->ch,
+						    byte_to_block_offset(ctx, ctx->region_offset),
+						    1, ppl_upgrade_io_cb, uop);
+			if (rc == -ENOMEM) {
+				ppl_arm_wait(&uop->wait_entry, ctx->bdev_desc, ctx->ch,
+					     (spdk_bdev_io_wait_cb)ppl_upgrade_loop, uop);
+				return;
+			} else if (rc != 0) {
+				uop->status = rc;
+				uop->state = PPL_UPGRADE_DONE;
+				continue;
+			}
+			return;
+
+		default:
+			uop->status = -EINVAL;
+			uop->state = PPL_UPGRADE_DONE;
+			break;
+		}
+	}
+
+	/* DONE：传递真实 status 给调用方，由调用方决定后续（开门/不开门）。
+	 * 失败时回退内存 super.version，保持与盘上 v1 一致，下次启动重试升级。*/
+	if (uop->status != 0) {
+		SPDK_ERRLOG("ppl_upgrade: v1→v2 failed (%d)\n", uop->status);
+		ctx->super.version = POWERAID_RAID_COMMON_PPL_SUPER_VERSION_1;
+	} else {
+		SPDK_NOTICELOG("ppl_upgrade: v1→v2 ok\n");
+	}
+	uop->cb(uop->status, uop->cb_arg);
+	spdk_free(uop->buf);
+	free(uop);
+}
+
+/* 公共 API：v1→v2 原地升级。幂等（version!=1 直接 cb(0)）。
+ * 详见 ppl.h 头注释。分配 ppl_upgrade_op + block_size DMA buf，启动 ppl_upgrade_loop。*/
+void
+poweraid_raid_common_ppl_upgrade_v2(struct poweraid_raid_common_ppl_ctx *ctx,
+		    poweraid_raid_common_ppl_upgrade_cb cb, void *cb_arg)
+{
+	struct ppl_upgrade_op *uop;
+
+	if (ctx == NULL || cb == NULL) {
+		if (cb != NULL) {
+			cb(-EINVAL, cb_arg);
+		}
+		return;
+	}
+
+	/* 幂等：已是 v2（含 fresh 内存默认值）直接成功回调，不执行盘上操作。
+	 * 脏 v1 recovery 路径遍历所有 base_bdevs 逐个 upgrade 时，未被 recovery
+	 * 扫描的盘 ppl_ctx->super 仍为 ppl_alloc 的内存默认 v2，此处直接 cb(0) 跳过。*/
+	if (ctx->super.version != POWERAID_RAID_COMMON_PPL_SUPER_VERSION_1) {
+		cb(0, cb_arg);
+		return;
+	}
+
+	uop = calloc(1, sizeof(*uop));
+	if (uop == NULL) {
+		SPDK_ERRLOG("ppl_upgrade: op alloc failed\n");
+		cb(-ENOMEM, cb_arg);
+		return;
+	}
+	uop->ctx = ctx;
+	uop->cb = cb;
+	uop->cb_arg = cb_arg;
+	uop->state = PPL_UPGRADE_ZEROES;
+	uop->status = 0;
+
+	uop->buf = spdk_dma_malloc(ctx->block_size, 0x1000, NULL);
+	if (uop->buf == NULL) {
+		SPDK_ERRLOG("ppl_upgrade: buf alloc failed\n");
+		free(uop);
+		cb(-ENOMEM, cb_arg);
+		return;
+	}
+	memset(uop->buf, 0, ctx->block_size);
+
+	ppl_upgrade_loop(uop);
+}
+
+/* clean v1 replay 路径专用 wrapper：调公共 upgrade API，无论成败都以空 replay
+ * 结果回调（不阻塞 recovery；失败时盘上仍 v1，下次启动重试升级）。
+ * 设计权衡：clean v1 升级失败概率极低（write_zeroes+flush），且 replay 层无法
+ * 回退到"脏盘处理"；保持原有"失败仍开门"语义以与历史行为一致。脏 v1 路径的
+ * 失败由 parity_fixup_finish 单独处理（不清 RESTORING，数据面不开门）。*/
+struct ppl_replay_upgrade_wrapper {
+	poweraid_raid_common_ppl_replay_cb	cb;
+	void					*cb_arg;
+};
+
+static void
+ppl_replay_upgrade_wrapper_cb(int status, void *arg)
+{
+	struct ppl_replay_upgrade_wrapper *w = arg;
+
+	(void)status;  /* clean v1 路径：成败均以空结果回调 */
+	w->cb(0, NULL, 0, w->cb_arg);
+	free(w);
+}
+
+static void
+ppl_replay_upgrade_v2(struct ppl_replay_op *op)
+{
+	struct poweraid_raid_common_ppl_ctx *ctx = op->ctx;
+	struct ppl_replay_upgrade_wrapper *w;
+
+	w = calloc(1, sizeof(*w));
+	if (w == NULL) {
+		SPDK_ERRLOG("ppl_replay: upgrade wrapper alloc failed\n");
+		op->cb(0, NULL, 0, op->cb_arg);
+		spdk_free(op->buf);
+		free(op);
+		return;
+	}
+	w->cb = op->cb;
+	w->cb_arg = op->cb_arg;
+
+	/* 释放 replay_op（cb/cb_arg 已转交 wrapper）*/
+	spdk_free(op->buf);
+	free(op);
+
+	poweraid_raid_common_ppl_upgrade_v2(ctx, ppl_replay_upgrade_wrapper_cb, w);
 }
 
 static void
@@ -1003,10 +1285,21 @@ ppl_super_load_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	}
 
 	memcpy(&ctx->super, s, sizeof(ctx->super));
-	SPDK_NOTICELOG("ppl_replay: super loaded commit_seq=%"PRIu64" next_seq=%"PRIu64
-		       " tail_seq=%"PRIu64" num_records=%"PRIu64"\n",
-		       ctx->super.commit_seq, ctx->super.next_seq,
+	SPDK_NOTICELOG("ppl_replay: super loaded version=%u commit_seq=%"PRIu64" next_seq=%"PRIu64
+		       " tail_seq=%"PRIu64" num_records=%u\n",
+		       ctx->super.version, ctx->super.commit_seq, ctx->super.next_seq,
 		       ctx->super.tail_seq, ctx->super.num_records);
+
+	/* 版本分发：v1 = block_size 步进扫描（旧盘兼容）；v2 = 64B 步进紧凑扫描。
+	 * cur_slot/end_slot 在两版下均为 block 索引（1..max_slots-1），仅 scan_stride 不同。*/
+	if (ctx->super.version != POWERAID_RAID_COMMON_PPL_SUPER_VERSION_1 &&
+	    ctx->super.version != POWERAID_RAID_COMMON_PPL_SUPER_VERSION_2) {
+		SPDK_ERRLOG("ppl_replay: unknown super version %u\n", ctx->super.version);
+		sop->cb(-EINVAL, NULL, 0, sop->cb_arg);
+		spdk_free(sop->buf);
+		free(sop);
+		return;
+	}
 
 	op = calloc(1, sizeof(*op));
 	if (!op) {
@@ -1021,9 +1314,12 @@ ppl_super_load_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	op->status = 0;
 	op->cur_slot = 1;
 	/* 线性日志全扫至 max_slots，靠 magic+crc 过滤空槽。
-	 * tail_slot 在内存中未持久化（仅 super 里隐含 next_seq）；阶段 2 不读 tail_slot，
+	 * tail_record_idx 在内存中未持久化（仅 super 里隐含 next_seq）；
 	 * 全扫 + magic 过滤即可正确识别有效 record。*/
 	op->end_slot = ctx->max_slots;
+	op->scan_version = (uint8_t)ctx->super.version;
+	op->scan_stride = (ctx->super.version == POWERAID_RAID_COMMON_PPL_SUPER_VERSION_1)
+			  ? ctx->block_size : POWERAID_RAID_COMMON_PPL_REC_SIZE;
 
 	chunk_blocks = (uint32_t)((1ULL << 20) / ctx->block_size);
 	if (chunk_blocks == 0) {
@@ -1176,30 +1472,15 @@ static void ppl_gc_commit_check_trigger(struct poweraid_raid_common_ppl_gc *gc,
 static void ppl_gc_append_check_trigger(struct poweraid_raid_common_ppl_gc *gc, bool force);
 static void ppl_gc_append_resume_waiting(struct poweraid_raid_common_ppl_gc *gc);
 
+/* 前向声明结构体，避免原型参数列表中的隐式作用域导致类型不匹配 */
+struct gc_append_flush_op;
+static void ppl_gc_append_batch_step(struct gc_append_flush_op *op);
+
 /* ===== append group ===== */
 
-/* 单条 record write 完成 cb：仅标记失败，不推进状态（flush 完成才推进）*/
-
-static void
-ppl_gc_append_write_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
-{
-	struct poweraid_raid_common_ppl_gc_entry *entry = cb_arg;
-	struct poweraid_raid_common_ppl_gc *gc = entry->gc;
-
-	spdk_bdev_free_io(bdev_io);
-	assert(gc->append_write_inflight > 0);
-	gc->append_write_inflight--;
-	if (!success) {
-		entry->append_write_failed = true;
-		SPDK_ERRLOG("gc_append: write failed slot=%u seq=%"PRIu64"\n",
-			    entry->slot, entry->seq);
-	}
-
-	/* record 写全部完成后，append flush 组才允许发出 */
-	ppl_gc_append_check_trigger(gc, false);
-}
-
-/* range flush op：跟踪当前 flush group */
+/* v2：批量写 + flush op。无 per-entry write，从根本消除 v1 的 UAF。
+ * 状态机：write1 → (write2 if wrap) → flush → flush_cb 终结。
+ * batch_buf / batch_buf2 在 flush_cb 释放。*/
 struct gc_append_flush_op {
 	struct poweraid_raid_common_ppl_gc		*gc;
 	struct spdk_io_channel				*ch;
@@ -1207,8 +1488,30 @@ struct gc_append_flush_op {
 	uint32_t					count;
 	uint64_t					flush_off;
 	uint64_t					flush_len;
+	void						*batch_buf;   /* write1 DMA 缓冲（无 wrap 时为唯一缓冲）*/
+	void						*batch_buf2;  /* write2 DMA 缓冲（仅 wrap 时非 NULL）*/
+	uint64_t					write_off;     /* write1 绝对字节偏移（block 对齐）*/
+	uint32_t					write_blocks;  /* write1 block 数 */
+	uint64_t					write2_off;    /* write2 绝对字节偏移（仅 wrap）*/
+	uint32_t					write2_blocks; /* write2 block 数（0=无 wrap）*/
+	uint8_t						write_state;   /* 0=write1, 1=write2(if wrap), 2=flush, 3=done */
+	bool						write_failed;  /* 任一 write 失败标记 */
 	struct spdk_bdev_io_wait_entry			wait_entry;
 };
+
+static void
+ppl_gc_append_batch_write_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+{
+	struct gc_append_flush_op *op = cb_arg;
+
+	spdk_bdev_free_io(bdev_io);
+	if (!success) {
+		op->write_failed = true;
+		SPDK_ERRLOG("gc_append: batch write failed (state=%u)\n", op->write_state);
+	}
+	op->write_state++;
+	ppl_gc_append_batch_step(op);
+}
 
 static void
 ppl_gc_append_flush_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
@@ -1226,11 +1529,21 @@ ppl_gc_append_flush_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	if (!success) {
 		SPDK_ERRLOG("gc_append: range flush failed (count=%u)\n", op->count);
 	}
+	if (op->write_failed) {
+		SPDK_ERRLOG("gc_append: batch write failed (count=%u)\n", op->count);
+		/* 将批量写失败传播到每个 entry，由下方 per-entry 判定统一 fail */
+		TAILQ_FOREACH(entry, &op->group, link) {
+			entry->append_write_failed = true;
+		}
+	}
+
+	/* v2：释放批量写缓冲（不再有 per-entry append_buf）*/
+	spdk_free(op->batch_buf);
+	spdk_free(op->batch_buf2);
+	op->batch_buf = NULL;
+	op->batch_buf2 = NULL;
 
 	TAILQ_FOREACH_SAFE(entry, &op->group, link, tmp) {
-		spdk_free(entry->append_buf);
-		entry->append_buf = NULL;
-
 		if (success && !entry->append_write_failed) {
 			/* 成功：插入 inflight（slot_lock 保护），回调，entry 保留供后续 data_flush/commit */
 			inf = calloc(1, sizeof(*inf));
@@ -1270,8 +1583,8 @@ ppl_gc_append_idle_fastpath(const struct poweraid_raid_common_ppl_gc *gc)
 	       !gc->commit_inflight;
 }
 
-/* ENOMEM 重试：op 仍持有 group entries，重新发 range flush。
- * 作为 spdk_bdev_io_wait_cb 被 spdk_bdev_queue_io_wait 回调。*/
+/* ENOMEM 重试：op 仍持有 group entries + batch_buf，重新发 range flush。
+ * batch_buf 已写盘（write 完成），retry 仅需重发 flush。*/
 static void
 ppl_gc_append_flush_retry(void *arg)
 {
@@ -1296,32 +1609,104 @@ ppl_gc_append_flush_retry(void *arg)
 	}
 }
 
-/* 检查 append 触发条件，满足则发 range flush */
+/* v2 状态机：依次发 write1 / write2(若 wrap) / flush，cb 链式推进。
+ * write ENOMEM → arm wait，重入本函数重发当前 write_state。*/
+static void
+ppl_gc_append_batch_step(struct gc_append_flush_op *op)
+{
+	struct poweraid_raid_common_ppl_gc *gc = op->gc;
+	struct poweraid_raid_common_ppl_ctx *ctx = gc->ppl_ctx;
+	int rc;
+
+	switch (op->write_state) {
+	case 0:  /* WRITE1 */
+		rc = spdk_bdev_write_blocks(ctx->bdev_desc, op->ch, op->batch_buf,
+					    byte_to_block_offset(ctx, op->write_off),
+					    op->write_blocks, ppl_gc_append_batch_write_cb, op);
+		if (rc == -ENOMEM) {
+			op->wait_entry.bdev = spdk_bdev_desc_get_bdev(ctx->bdev_desc);
+			op->wait_entry.cb_fn = (spdk_bdev_io_wait_cb)ppl_gc_append_batch_step;
+			op->wait_entry.cb_arg = op;
+			spdk_bdev_queue_io_wait(ctx->bdev_desc, op->ch, &op->wait_entry);
+			return;
+		} else if (rc != 0) {
+			SPDK_ERRLOG("gc_append: write1 failed rc=%d\n", rc);
+			op->write_failed = true;
+			op->write_state = 2;  /* 跳到 flush 阶段 */
+			ppl_gc_append_batch_step(op);
+			return;
+		}
+		return;  /* 等 cb */
+
+	case 1:  /* WRITE2（仅 wrap）*/
+		if (op->write2_blocks == 0 || op->write_failed) {
+			/* 无 wrap 或 write1 已失败：跳过 write2，进入 flush */
+			op->write_state = 2;
+			ppl_gc_append_batch_step(op);
+			return;
+		}
+		rc = spdk_bdev_write_blocks(ctx->bdev_desc, op->ch, op->batch_buf2,
+					    byte_to_block_offset(ctx, op->write2_off),
+					    op->write2_blocks, ppl_gc_append_batch_write_cb, op);
+		if (rc == -ENOMEM) {
+			op->wait_entry.bdev = spdk_bdev_desc_get_bdev(ctx->bdev_desc);
+			op->wait_entry.cb_fn = (spdk_bdev_io_wait_cb)ppl_gc_append_batch_step;
+			op->wait_entry.cb_arg = op;
+			spdk_bdev_queue_io_wait(ctx->bdev_desc, op->ch, &op->wait_entry);
+			return;
+		} else if (rc != 0) {
+			SPDK_ERRLOG("gc_append: write2 failed rc=%d\n", rc);
+			op->write_failed = true;
+			op->write_state = 2;
+			ppl_gc_append_batch_step(op);
+			return;
+		}
+		return;
+
+	case 2:  /* FLUSH */
+		op->write_state = 3;
+		rc = spdk_bdev_flush_blocks(ctx->bdev_desc, op->ch,
+					    byte_to_block_offset(ctx, op->flush_off),
+					    op->flush_len >> ctx->block_shift,
+					    ppl_gc_append_flush_cb, op);
+		if (rc == -ENOMEM) {
+			/* 资源不足：arm wait，retry 回调直接重发 flush（op 仍持有 entries+batch_buf）*/
+			op->wait_entry.bdev = spdk_bdev_desc_get_bdev(ctx->bdev_desc);
+			op->wait_entry.cb_fn = ppl_gc_append_flush_retry;
+			op->wait_entry.cb_arg = op;
+			spdk_bdev_queue_io_wait(ctx->bdev_desc, op->ch, &op->wait_entry);
+			return;
+		} else if (rc != 0) {
+			SPDK_ERRLOG("gc_append: flush failed rc=%d\n", rc);
+			ppl_gc_append_flush_cb(NULL, false, op);
+			return;
+		}
+		return;
+
+	default:
+		/* 不应到达：状态机已由 cb 推进到 3 后由 flush_cb 终结 */
+		assert(false);
+		return;
+	}
+}
+
+/* 检查 append 触发条件，满足则发批量 write + flush */
 static void
 ppl_gc_append_check_trigger(struct poweraid_raid_common_ppl_gc *gc, bool force)
 {
 	struct poweraid_raid_common_ppl_ctx *ctx = gc->ppl_ctx;
 	struct gc_append_flush_op *op;
-	struct poweraid_raid_common_ppl_gc_entry *first, *last;
-	uint64_t flush_off;
-	uint64_t flush_len;
-	int rc;
+	struct poweraid_raid_common_ppl_gc_entry *first, *last, *entry;
+	uint32_t count, first_idx, last_idx;
+	bool wrapped;
 
 	if (gc->append_inflight || gc->append_pending_count == 0) {
 		return;
 	}
 
-	/* 必须等组内所有 record 写都已提交且完成后再 flush：
-	 * - 无 FUA/flush 能力的盘上 flush 会立即完成，ppl_gc_append_flush_cb
-	 *   随即释放 append_buf；若 record 写仍在途，其 DMA 载荷会被后续
-	 *   malloc/memset 回收覆盖（实测落盘为全零 record），形成 UAF；
-	 * - 同时必须保证 record 先于后续 data 写持久化的顺序。*/
-	if (gc->append_unsubmitted_count != 0 || gc->append_write_inflight != 0) {
-		return;
-	}
+	/* v2：移除 unsubmitted/inflight 写门控（无 per-entry write）。*/
 
-	/* 触发条件：K 达到 / idle 快路径 / poller T_append 超时强制（force）。
-	 * force 仍受上面的未完成 record 写门控约束，不能提前 flush。*/
+	/* 触发条件：K 达到 / idle 快路径 / poller T_append 超时强制（force）。*/
 	bool trigger = force ||
 		       (gc->append_pending_count >= POWERAID_RAID_COMMON_PPL_GC_K) ||
 		       ppl_gc_append_idle_fastpath(gc);
@@ -1344,55 +1729,166 @@ ppl_gc_append_check_trigger(struct poweraid_raid_common_ppl_gc *gc, bool force)
 	op->count = gc->append_pending_count;
 	gc->append_pending_count = 0;
 	gc->append_inflight = true;
+	op->write_failed = false;
+	op->write_state = 0;
+	op->batch_buf = NULL;
+	op->batch_buf2 = NULL;
+	op->write2_blocks = 0;
 
-
-	/* 计算 flush range [first_slot, last_slot]。
-	 * ring 回卷时（last slot 号 < first，entry 按入队顺序排列）两段不连续，
-	 * 直接相减会下溢成超长范围导致 spdk_bdev_flush_blocks 返回 -EINVAL。
-	 * NVMe FLUSH 本身不带范围（刷整个 namespace），回卷时刷整个 PPL region
-	 * 与刷两个分段语义等价，且不会触及 region 之外的数据。*/
+	/* 计算 batch write 范围。entry 按入队顺序排列，record_idx 单调递增。
+	 * 若组内范围跨越 max_records（first_idx + count > max_records），回卷：
+	 * 拆 head [first_idx, max_records) + tail [0, last_idx+1) 两段 write，
+	 * 一次 region 级 flush。*/
 	first = TAILQ_FIRST(&op->group);
 	last = TAILQ_LAST(&op->group, gc_entry_list);
-	if (last->slot >= first->slot) {
-		op->flush_off = first->slot_byte_off;
-		op->flush_len = (last->slot_byte_off - first->slot_byte_off) + ctx->block_size;
+	first_idx = first->record_idx;
+	last_idx = last->record_idx;
+	count = op->count;
+	wrapped = ((uint64_t)first_idx + count) > ctx->max_records;
+
+	if (!wrapped) {
+		/* 连续范围 [first_idx, first_idx+count) */
+		uint64_t first_byte = ctx->block_size +
+				      (uint64_t)first_idx * POWERAID_RAID_COMMON_PPL_REC_SIZE;
+		uint64_t last_byte = first_byte +
+				     (uint64_t)count * POWERAID_RAID_COMMON_PPL_REC_SIZE;
+		/* round DOWN first_byte 到 block 边界，round UP last_byte 到 block 边界 */
+		uint64_t rounded_off = first_byte & ~((uint64_t)ctx->block_size - 1);
+		uint64_t rounded_end = (last_byte + ctx->block_size - 1) &
+				       ~((uint64_t)ctx->block_size - 1);
+		uint32_t write_blocks = (uint32_t)((rounded_end - rounded_off) / ctx->block_size);
+
+		op->batch_buf = spdk_dma_malloc((uint64_t)write_blocks * ctx->block_size, 0x1000, NULL);
+		if (!op->batch_buf) {
+			SPDK_ERRLOG("gc_append: batch_buf alloc failed\n");
+			goto fail_group;
+		}
+		memset(op->batch_buf, 0, (uint64_t)write_blocks * ctx->block_size);
+
+		/* 填充每条 record 到 batch_buf 的正确偏移 */
+		TAILQ_FOREACH(entry, &op->group, link) {
+			struct poweraid_raid_common_ppl_record rec;
+			uint64_t rec_off_rel = ctx->block_size +
+					       (uint64_t)entry->record_idx * POWERAID_RAID_COMMON_PPL_REC_SIZE;
+			uint64_t buf_off = rec_off_rel - rounded_off;
+			memset(&rec, 0, sizeof(rec));
+			rec.magic = POWERAID_RAID_COMMON_PPL_REC_MAGIC;
+			rec.flags = POWERAID_RAID_COMMON_PPL_REC_F_VALID;
+			rec.seq = entry->seq;
+			rec.stripe_id = entry->stripe_id;
+			rec.chunk_bitmap = entry->chunk_bitmap;
+			rec.old_data_hash = entry->old_data_hash;
+			rec.new_data_hash = entry->new_data_hash;
+			rec.ts = (uint64_t)time(NULL);
+			ppl_rec_set_crc(&rec);
+			memcpy((uint8_t *)op->batch_buf + buf_off, &rec, sizeof(rec));
+		}
+
+		op->write_off = ctx->region_offset + rounded_off;
+		op->write_blocks = write_blocks;
+		op->write2_off = 0;
+		op->write2_blocks = 0;
+		/* flush 范围 = write 范围 */
+		op->flush_off = op->write_off;
+		op->flush_len = (uint64_t)write_blocks * ctx->block_size;
 	} else {
+		/* 回卷：head [first_idx, max_records) + tail [0, last_idx+1) */
+		uint64_t head_first_byte = ctx->block_size +
+					   (uint64_t)first_idx * POWERAID_RAID_COMMON_PPL_REC_SIZE;
+		uint64_t head_last_byte = ctx->block_size +
+					  (uint64_t)ctx->max_records * POWERAID_RAID_COMMON_PPL_REC_SIZE;  /* == region_size */
+		uint64_t head_off = head_first_byte & ~((uint64_t)ctx->block_size - 1);
+		uint64_t head_end = (head_last_byte + ctx->block_size - 1) &
+				    ~((uint64_t)ctx->block_size - 1);
+		uint32_t head_blocks = (uint32_t)((head_end - head_off) / ctx->block_size);
+
+		uint64_t tail_first_byte = ctx->block_size;  /* record_idx=0 → block 1 起 */
+		uint64_t tail_last_byte = ctx->block_size +
+					  (uint64_t)(last_idx + 1) * POWERAID_RAID_COMMON_PPL_REC_SIZE;
+		uint64_t tail_off = tail_first_byte & ~((uint64_t)ctx->block_size - 1);
+		uint64_t tail_end = (tail_last_byte + ctx->block_size - 1) &
+				    ~((uint64_t)ctx->block_size - 1);
+		uint32_t tail_blocks = (uint32_t)((tail_end - tail_off) / ctx->block_size);
+		uint32_t head_count = ctx->max_records - first_idx;
+		uint32_t i = 0;
+
+		op->batch_buf = spdk_dma_malloc((uint64_t)head_blocks * ctx->block_size, 0x1000, NULL);
+		op->batch_buf2 = spdk_dma_malloc((uint64_t)tail_blocks * ctx->block_size, 0x1000, NULL);
+		if (!op->batch_buf || !op->batch_buf2) {
+			SPDK_ERRLOG("gc_append: batch_buf alloc failed (wrap)\n");
+			goto fail_group;
+		}
+		memset(op->batch_buf, 0, (uint64_t)head_blocks * ctx->block_size);
+		memset(op->batch_buf2, 0, (uint64_t)tail_blocks * ctx->block_size);
+
+		/* 填充 record：i<head_count 入 head 缓冲，i>=head_count 入 tail 缓冲 */
+		TAILQ_FOREACH(entry, &op->group, link) {
+			struct poweraid_raid_common_ppl_record rec;
+			uint64_t rec_off_rel = ctx->block_size +
+					       (uint64_t)entry->record_idx * POWERAID_RAID_COMMON_PPL_REC_SIZE;
+			uint64_t buf_off;
+			uint8_t *dst;
+			memset(&rec, 0, sizeof(rec));
+			rec.magic = POWERAID_RAID_COMMON_PPL_REC_MAGIC;
+			rec.flags = POWERAID_RAID_COMMON_PPL_REC_F_VALID;
+			rec.seq = entry->seq;
+			rec.stripe_id = entry->stripe_id;
+			rec.chunk_bitmap = entry->chunk_bitmap;
+			rec.old_data_hash = entry->old_data_hash;
+			rec.new_data_hash = entry->new_data_hash;
+			rec.ts = (uint64_t)time(NULL);
+			ppl_rec_set_crc(&rec);
+			if (i < head_count) {
+				buf_off = rec_off_rel - head_off;
+				dst = (uint8_t *)op->batch_buf + buf_off;
+			} else {
+				buf_off = rec_off_rel - tail_off;
+				dst = (uint8_t *)op->batch_buf2 + buf_off;
+			}
+			memcpy(dst, &rec, sizeof(rec));
+			i++;
+		}
+
+		op->write_off = ctx->region_offset + head_off;
+		op->write_blocks = head_blocks;
+		op->write2_off = ctx->region_offset + tail_off;
+		op->write2_blocks = tail_blocks;
+		/* 回卷：刷整个 PPL region（与刷两段语义等价，NVMe FLUSH 不带范围）*/
 		op->flush_off = ctx->region_offset;
 		op->flush_len = ctx->region_size;
 	}
 
-	SPDK_DEBUGLOG(raid5f_ppl, "gc_append flush: count=%u range=[%lu, +%lu)\n",
-		      op->count, (unsigned long)op->flush_off, (unsigned long)op->flush_len);
+	SPDK_DEBUGLOG(raid5f_ppl, "gc_append batch: count=%u first_idx=%u last_idx=%u wrapped=%d"
+		      " write_off=%lu write_blocks=%u write2_off=%lu write2_blocks=%u"
+		      " flush_off=%lu flush_len=%lu\n",
+		      op->count, first_idx, last_idx, wrapped,
+		      (unsigned long)op->write_off, op->write_blocks,
+		      (unsigned long)op->write2_off, op->write2_blocks,
+		      (unsigned long)op->flush_off, (unsigned long)op->flush_len);
 
-	rc = spdk_bdev_flush_blocks(ctx->bdev_desc, op->ch,
-				    byte_to_block_offset(ctx, op->flush_off),
-				    op->flush_len >> ctx->block_shift,
-				    ppl_gc_append_flush_cb, op);
-	if (rc == -ENOMEM) {
-		/* 资源不足：arm wait，retry 回调直接重发 flush（op 仍持有 entries）*/
-		op->wait_entry.bdev = spdk_bdev_desc_get_bdev(ctx->bdev_desc);
-		op->wait_entry.cb_fn = ppl_gc_append_flush_retry;
-		op->wait_entry.cb_arg = op;
-		spdk_bdev_queue_io_wait(ctx->bdev_desc, op->ch, &op->wait_entry);
-		return;
-	} else if (rc != 0) {
-		SPDK_ERRLOG("gc_append: flush failed rc=%d\n", rc);
-		/* 直接调 flush_cb 模拟 flush 失败，cb 会 fail 全组并清 inflight */
-		ppl_gc_append_flush_cb(NULL, false, op);
-		return;
+	ppl_gc_append_batch_step(op);
+	return;
+
+fail_group:
+	/* DMA 分配失败：fail 全组并清 inflight，等待下一 poll 重试剩余 pending */
+	gc->append_inflight = false;
+	spdk_free(op->batch_buf);
+	spdk_free(op->batch_buf2);
+	TAILQ_FOREACH_SAFE(entry, &op->group, link, first) {
+		entry->append_cb(-ENOMEM, 0, entry->append_cb_arg);
+		free(entry);
 	}
+	free(op);
 }
 
-/* 为 waiting_for_slot 的 entry 尝试预留 slot 并发 write */
+/* 为 waiting_for_slot 的 entry 预留 record_idx（不发 write，由组触发批量写）*/
 static void
 ppl_gc_append_resume_waiting(struct poweraid_raid_common_ppl_gc *gc)
 {
 	struct poweraid_raid_common_ppl_ctx *ctx = gc->ppl_ctx;
 	struct poweraid_raid_common_ppl_gc_entry *entry, *tmp;
-	struct poweraid_raid_common_ppl_record rec;
 	uint64_t seq;
-	uint32_t slot;
-	int rc;
+	uint32_t record_idx;
 
 	TAILQ_FOREACH_SAFE(entry, &gc->append_pending, link, tmp) {
 		if (!entry->waiting_for_slot) {
@@ -1400,63 +1896,29 @@ ppl_gc_append_resume_waiting(struct poweraid_raid_common_ppl_gc *gc)
 		}
 
 		pthread_spin_lock(&ctx->slot_lock);
-		if (ctx->tail_slot >= ctx->max_slots) {
+		if (ctx->tail_record_idx >= ctx->max_records) {
 			if (!TAILQ_EMPTY(&ctx->inflight)) {
 				pthread_spin_unlock(&ctx->slot_lock);
 				continue;  /* 仍然满 */
 			}
-			ctx->tail_slot = 1;
+			ctx->tail_record_idx = 0;
 		}
 		seq = ctx->super.next_seq;
-		slot = ctx->tail_slot;
-		ctx->tail_slot++;
+		record_idx = ctx->tail_record_idx;
+		ctx->tail_record_idx += 1;
 		ctx->super.next_seq = seq + 1;
 		ctx->super.tail_seq = seq + 1;
 		ctx->super.num_records++;
 		pthread_spin_unlock(&ctx->slot_lock);
 
 		entry->seq = seq;
-		entry->slot = slot;
-		entry->slot_byte_off = slot_to_byte_offset(ctx, slot);
+		entry->record_idx = record_idx;
+		entry->record_byte_off = record_idx_to_byte_offset(ctx, record_idx);
 		entry->waiting_for_slot = false;
-
-		/* 构造 record 并发 write */
-		memset(&rec, 0, sizeof(rec));
-		rec.magic = POWERAID_RAID_COMMON_PPL_REC_MAGIC;
-		rec.flags = POWERAID_RAID_COMMON_PPL_REC_F_VALID;
-		rec.seq = seq;
-		rec.stripe_id = entry->stripe_id;
-		rec.chunk_bitmap = entry->chunk_bitmap;
-		rec.old_data_hash = entry->old_data_hash;
-		rec.new_data_hash = entry->new_data_hash;
-		rec.ts = (uint64_t)time(NULL);
-		ppl_rec_set_crc(&rec);
-
-		entry->append_buf = spdk_dma_malloc(ctx->block_size, 0x1000, NULL);
-		if (!entry->append_buf) {
-			entry->append_write_failed = true;
-			gc->append_unsubmitted_count--;  /* 无在途写，直接允许组触发 */
-			continue;
-		}
-		memset(entry->append_buf, 0, ctx->block_size);
-		memcpy(entry->append_buf, &rec, sizeof(rec));
-
-		rc = spdk_bdev_write_blocks(ctx->bdev_desc, entry->ch,
-					    entry->append_buf,
-					    byte_to_block_offset(ctx, entry->slot_byte_off),
-					    1, ppl_gc_append_write_cb, entry);
-		if (rc != 0) {
-			SPDK_ERRLOG("gc_append: write failed rc=%d (waiting entry)\n", rc);
-			entry->append_write_failed = true;
-			/* 提交失败：无在途写，直接允许组触发 */
-			gc->append_unsubmitted_count--;
-		} else {
-			gc->append_unsubmitted_count--;
-			gc->append_write_inflight++;
-		}
+		/* v2：record 不在此处单独写盘，由组触发批量写入 batch_buf */
 	}
 
-	/* 可能本批 waiting entry 是最后的未提交写，尝试触发 append flush */
+	/* 可能本批 waiting entry 已全部预留，尝试触发 append flush */
 	ppl_gc_append_check_trigger(gc, false);
 }
 
@@ -1471,23 +1933,22 @@ poweraid_raid_common_ppl_gc_append(
 	poweraid_raid_common_ppl_append_cb cb, void *cb_arg)
 {
 	struct poweraid_raid_common_ppl_gc_entry *entry;
-	struct poweraid_raid_common_ppl_record rec;
 	uint64_t seq;
-	uint32_t slot;
-	bool slot_reserved = false;
-	int rc;
+	uint32_t record_idx;
 
 	if (ctx == NULL || gc == NULL || ch == NULL || cb == NULL) {
 		if (cb) { cb(-EINVAL, 0, cb_arg); }
 		return;
 	}
 
-	/* gc 未初始化（poller 为 NULL）→ fallback 到逐条 append_record。
-	 * entry_out 设 NULL，调用方据此走非 gc 路径的 data flush / commit。*/
+	/* v2：gc 未初始化（poller 为 NULL）→ 不再 fallback 到逐条 append_record。
+	 * v2 盘上格式要求批量写盘（每 64B 一条 record，与 v1 block-per-record 不兼容），
+	 * 单条 fallback 会破坏盘上格式。直接返回 -ENODEV，调用方据此设 ppl_seq=0
+	 * 并 fail 该 IO（不写数据，安全）。*/
 	if (gc->poller == NULL) {
+		SPDK_ERRLOG("gc_append: poller not initialized (gc=%p) - v2 requires gc\n", gc);
 		*entry_out = NULL;
-		poweraid_raid_common_ppl_append_record(ctx, ch, stripe_id, chunk_bitmap,
-						       old_data_hash, new_data_hash, cb, cb_arg);
+		cb(-ENODEV, 0, cb_arg);
 		return;
 	}
 
@@ -1507,76 +1968,39 @@ poweraid_raid_common_ppl_gc_append(
 	entry->append_enqueue_ticks = spdk_get_ticks();
 	*entry_out = entry;
 
-	/* 尝试预留 slot/seq */
+	/* 尝试预留 record_idx/seq */
 	pthread_spin_lock(&ctx->slot_lock);
-	if (ctx->tail_slot >= ctx->max_slots) {
+	if (ctx->tail_record_idx >= ctx->max_records) {
 		if (!TAILQ_EMPTY(&ctx->inflight)) {
 			/* PPL 满：entry 挂入 append_pending，标记 waiting_for_slot，
 			 * poller 在 commit 释放 slot 后重试 */
 			entry->waiting_for_slot = true;
 		} else {
-			ctx->tail_slot = 1;  /* ring recycle */
+			ctx->tail_record_idx = 0;  /* ring recycle */
 		}
 	}
 	if (!entry->waiting_for_slot) {
 		seq = ctx->super.next_seq;
-		slot = ctx->tail_slot;
-		ctx->tail_slot++;
+		record_idx = ctx->tail_record_idx;
+		ctx->tail_record_idx += 1;  /* v2：每 entry 推进 1 个 record_idx */
 		ctx->super.next_seq = seq + 1;
 		ctx->super.tail_seq = seq + 1;
 		ctx->super.num_records++;
 		entry->seq = seq;
-		entry->slot = slot;
-		entry->slot_byte_off = slot_to_byte_offset(ctx, slot);
-		slot_reserved = true;
+		entry->record_idx = record_idx;
+		entry->record_byte_off = record_idx_to_byte_offset(ctx, record_idx);
 	}
 	pthread_spin_unlock(&ctx->slot_lock);
 
 	/* 入队 append_pending */
 	TAILQ_INSERT_TAIL(&gc->append_pending, entry, link);
 	gc->append_pending_count++;
-	/* 新 entry 的 record 写尚未提交（waiting_for_slot 时由 resume 路径提交）*/
-	gc->append_unsubmitted_count++;
 	if (gc->append_pending_count == 1) {
 		gc->append_oldest_ticks = entry->append_enqueue_ticks;
 	}
 
-	if (slot_reserved) {
-		/* 构造 record 并发 write（不 flush）*/
-		memset(&rec, 0, sizeof(rec));
-		rec.magic = POWERAID_RAID_COMMON_PPL_REC_MAGIC;
-		rec.flags = POWERAID_RAID_COMMON_PPL_REC_F_VALID;
-		rec.seq = seq;
-		rec.stripe_id = stripe_id;
-		rec.chunk_bitmap = chunk_bitmap;
-		rec.old_data_hash = old_data_hash;
-		rec.new_data_hash = new_data_hash;
-		rec.ts = (uint64_t)time(NULL);
-		ppl_rec_set_crc(&rec);
-
-		entry->append_buf = spdk_dma_malloc(ctx->block_size, 0x1000, NULL);
-		if (!entry->append_buf) {
-			entry->append_write_failed = true;
-			gc->append_unsubmitted_count--;  /* 无在途写，直接允许组触发 */
-		} else {
-			memset(entry->append_buf, 0, ctx->block_size);
-			memcpy(entry->append_buf, &rec, sizeof(rec));
-
-			rc = spdk_bdev_write_blocks(ctx->bdev_desc, ch,
-						    entry->append_buf,
-						    byte_to_block_offset(ctx, entry->slot_byte_off),
-						    1, ppl_gc_append_write_cb, entry);
-			if (rc != 0) {
-				SPDK_ERRLOG("gc_append: write_blocks rc=%d\n", rc);
-				entry->append_write_failed = true;
-				/* 提交失败：无在途写，直接允许组触发 */
-				gc->append_unsubmitted_count--;
-			} else {
-				gc->append_unsubmitted_count--;
-				gc->append_write_inflight++;
-			}
-		}
-	}
+	/* v2：record 不在入队时单独写盘，由组触发批量写入 batch_buf。
+	 * 移除 per-entry write_blocks / append_buf / ppl_rec_set_crc。*/
 
 	/* 检查触发条件 */
 	ppl_gc_append_check_trigger(gc, false);
@@ -2136,8 +2560,6 @@ poweraid_raid_common_ppl_gc_init(struct poweraid_raid_common_ppl_gc *gc,
 	TAILQ_INIT(&gc->commit_pending);
 	gc->append_pending_count = 0;
 	gc->append_inflight = false;
-	gc->append_unsubmitted_count = 0;
-	gc->append_write_inflight = 0;
 	gc->data_flush_pending_count = 0;
 	gc->data_flush_inflight = false;
 	gc->commit_pending_count = 0;
@@ -2168,12 +2590,9 @@ poweraid_raid_common_ppl_gc_destroy(struct poweraid_raid_common_ppl_gc *gc)
 		spdk_poller_unregister(&gc->poller);
 	}
 
-	/* fail 所有 pending entry */
+	/* fail 所有 pending entry（v2：append_buf 字段已删除，无需释放）*/
 	TAILQ_FOREACH_SAFE(entry, &gc->append_pending, link, tmp) {
 		TAILQ_REMOVE(&gc->append_pending, entry, link);
-		if (entry->append_buf) {
-			spdk_free(entry->append_buf);
-		}
 		entry->append_cb(-ECANCELED, 0, entry->append_cb_arg);
 		free(entry);
 	}

@@ -181,17 +181,90 @@ static void parity_fixup_write_or_next(struct parity_fixup *op);
 static void parity_fixup_write_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg);
 static void parity_fixup_flush_cb(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg);
 
+/* v1→v2 升级遍历上下文：parity_fixup 完成后、数据面开门前，串行遍历所有
+ * base_bdevs 对 ppl_ctx 调 poweraid_raid_common_ppl_upgrade_v2。
+ * 幂等性：upgrade API 对 v2 盘直接 cb(0) 跳过；仅 v1 盘执行清零+写 super。
+ * 修复脏 v1 掉电恢复 bug：脏 v1 盘若不升级，v33 写入用 v2 几何写 v1 super 盘，
+ * 下次启动 replay 用 block_size 步进误读 v2 record，导致数据损坏。
+ * RESTORING 在 upgrade 期间保持 set（数据面门控 ONLINE && !RESTORING）。*/
+struct parity_fixup_upgrade {
+	struct poweraid_raid_common_raid	*raid;
+	uint8_t					idx;     /* 下一个待升级的 base_bdev 索引 */
+	int					status;  /* 第一个失败的错误码（0=全部成功）*/
+};
+
+static void parity_fixup_upgrade_next(struct parity_fixup_upgrade *up);
+static void parity_fixup_upgrade_cb(int status, void *cb_arg);
+
 static void
 parity_fixup_finish(struct parity_fixup *op)
 {
 	struct poweraid_raid_common_raid *raid = op->raid;
+	struct parity_fixup_upgrade *up;
 
 	SPDK_NOTICELOG("online: parity fixup done, %u uncommitted stripes processed\n",
 		       op->num);
 	poweraid_raid_common_recovery_free_result(op->results);
 	free(op);
-	/* recovery + fixup 全部落盘后数据面才允许 IO */
-	poweraid_raid_state_clear(&raid->state, POWERAID_RAID_ST_RESTORING);
+
+	/* recovery + fixup 全部落盘后，对 v1 盘执行 upgrade v2（数据面开门前）。
+	 * PPL 为阵列级单日志（recovery 只扫首个有 ppl_ctx 的盘），但 VALIDATE_MD
+	 * 给每个 bdev 都分配了 ppl_ctx；upgrade API 幂等，v2 盘直接 cb(0) 跳过，
+	 * v1 盘（仅 recovery 扫描盘，ppl_super_load_cb 从盘上加载了 v1 super）
+	 * 执行清零 record 区 + 写 v2 super。*/
+	up = calloc(1, sizeof(*up));
+	if (up == NULL) {
+		/* 无法分配 upgrade 上下文：不清 RESTORING，数据面保持关闭（安全降级）*/
+		SPDK_ERRLOG("online: upgrade ctx alloc failed, RESTORING retained\n");
+		return;
+	}
+	up->raid = raid;
+	up->idx = 0;
+	up->status = 0;
+	parity_fixup_upgrade_next(up);
+}
+
+static void
+parity_fixup_upgrade_cb(int status, void *cb_arg)
+{
+	struct parity_fixup_upgrade *up = cb_arg;
+
+	if (status != 0 && up->status == 0) {
+		up->status = status;
+		/* 记录首个失败但不中断遍历：让所有 v1 盘都有机会尝试升级，
+		 * 便于一次性暴露全部失败盘。*/
+	}
+	up->idx++;
+	parity_fixup_upgrade_next(up);
+}
+
+static void
+parity_fixup_upgrade_next(struct parity_fixup_upgrade *up)
+{
+	struct poweraid_raid_common_raid *raid = up->raid;
+	struct poweraid_raid_common_bdev *bdev;
+
+	while (up->idx < raid->num_base_bdevs) {
+		bdev = raid->base_bdevs[up->idx];
+		if (bdev != NULL && bdev->ppl_ctx != NULL) {
+			poweraid_raid_common_ppl_upgrade_v2(
+				(struct poweraid_raid_common_ppl_ctx *)bdev->ppl_ctx,
+				parity_fixup_upgrade_cb, up);
+			return;  /* 等 cb */
+		}
+		up->idx++;
+	}
+
+	/* 全部遍历完成：成功才清 RESTORING 开门；失败保持关闭。
+	 * 失败时盘上仍 v1，开门会被 v33 v2 几何写入腐化，必须人工介入。*/
+	if (up->status != 0) {
+		SPDK_ERRLOG("online: parity fixup done but v1→v2 upgrade failed (%d), "
+			    "data plane stays closed (RESTORING retained)\n", up->status);
+		/* 不清 RESTORING */
+	} else {
+		poweraid_raid_state_clear(&raid->state, POWERAID_RAID_ST_RESTORING);
+	}
+	free(up);
 }
 
 /* stop 与 fixup 并发时安全终止（通道可能已销毁，不能再提交 bdev IO）*/
