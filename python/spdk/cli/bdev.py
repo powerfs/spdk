@@ -820,6 +820,32 @@ def add_parser(subparsers):
     p.add_argument('-n', '--name', help='RAID bdev name', required=True)
     p.set_defaults(func=bdev_poweraid_raid5f_get_merge_delay)
 
+    def bdev_poweraid_raid_get_info(args):
+        print_json(args.client.bdev_poweraid_raid_get_info(name=args.name))
+    p = subparsers.add_parser('bdev_poweraid_raid_get_info',
+                              help='Query RAID state and per-slot view for poweraid RAID.')
+    p.add_argument('-n', '--name', help='RAID bdev name', required=True)
+    p.set_defaults(func=bdev_poweraid_raid_get_info)
+
+    def bdev_poweraid_raid_clear_disk(args):
+        print_json(args.client.bdev_poweraid_raid_clear_disk(bdev=args.bdev))
+    p = subparsers.add_parser('bdev_poweraid_raid_clear_disk',
+                              help='Erase RAID superblock from a retired member disk.')
+    p.add_argument('-b', '--bdev', help='Bdev name to clear', required=True)
+    p.set_defaults(func=bdev_poweraid_raid_clear_disk)
+
+    def bdev_poweraid_raid_replace_base_bdev(args):
+        print_json(args.client.bdev_poweraid_raid_replace_base_bdev(
+            name=args.name,
+            slot=args.slot,
+            bdev=args.bdev))
+    p = subparsers.add_parser('bdev_poweraid_raid_replace_base_bdev',
+                              help='Replace a base bdev in a poweraid RAID array at the specified slot.')
+    p.add_argument('-n', '--name', help='RAID bdev name', required=True)
+    p.add_argument('-s', '--slot', help='Slot index of the base bdev to replace', type=int, required=True)
+    p.add_argument('-b', '--bdev', help='New base bdev name', required=True)
+    p.set_defaults(func=bdev_poweraid_raid_replace_base_bdev)
+
     # split
     def bdev_split_create(args):
         print_array(args.client.bdev_split_create(

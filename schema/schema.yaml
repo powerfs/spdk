@@ -4847,6 +4847,48 @@ methods:
         type: string
         required: true
         description: RAID bdev name
+  - name: bdev_poweraid_raid_get_info
+    description: |
+      Query RAID state, rebuild flags, and per-slot view for a poweraid RAID bdev.
+    result:
+      type: object
+      description: Object containing RAID state, rebuild status, and slot info
+    params:
+      - name: name
+        type: string
+        required: true
+        description: RAID bdev name
+  - name: bdev_poweraid_raid_clear_disk
+    description: |
+      Erase RAID superblock from a retired member disk.
+    result:
+      type: boolean
+      description: true on success
+    params:
+      - name: bdev
+        type: string
+        required: true
+        description: Bdev name to clear superblock from
+  - name: bdev_poweraid_raid_replace_base_bdev
+    description: |
+      Replace a base bdev in a poweraid RAID array at the specified slot.
+      Used for hot-swap/rebuild scenarios.
+    result:
+      type: boolean
+      description: true on success
+    params:
+      - name: name
+        type: string
+        required: true
+        description: RAID bdev name
+      - name: slot
+        type: uint32
+        required: true
+        description: Slot index of the base bdev to replace
+      - name: bdev
+        type: string
+        required: true
+        description: New base bdev name to insert into the slot
   - name: bdev_split_create
     description: This is used to split an underlying block device and create several smaller equal-sized vbdevs.
     params:

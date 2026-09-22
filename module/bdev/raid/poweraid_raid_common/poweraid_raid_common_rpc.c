@@ -185,7 +185,7 @@ struct rpc_replace_base_bdev {
 	struct spdk_jsonrpc_request *request;
 };
 
-static const struct spdk_json_object_decoder rpc_replace_base_bdev_decoders[] = {
+static const struct spdk_json_object_decoder rpc_bdev_poweraid_raid_replace_base_bdev_decoders_manual[] = {
 	{"name", offsetof(struct rpc_replace_base_bdev, name), spdk_json_decode_string},
 	{"slot", offsetof(struct rpc_replace_base_bdev, slot), spdk_json_decode_uint32},
 	{"bdev", offsetof(struct rpc_replace_base_bdev, bdev), spdk_json_decode_string},
@@ -228,8 +228,8 @@ rpc_bdev_poweraid_raid_replace_base_bdev(struct spdk_jsonrpc_request *request,
 		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
 		return;
 	}
-	if (spdk_json_decode_object(params, rpc_replace_base_bdev_decoders,
-				    SPDK_COUNTOF(rpc_replace_base_bdev_decoders), req)) {
+	if (spdk_json_decode_object(params, rpc_bdev_poweraid_raid_replace_base_bdev_decoders_manual,
+				    SPDK_COUNTOF(rpc_bdev_poweraid_raid_replace_base_bdev_decoders_manual), req)) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_PARSE_ERROR,
 						 "spdk_json_decode_object failed");
 		free(req);
@@ -323,7 +323,7 @@ struct rpc_poweraid_raid_get_info {
 	char	*name;
 };
 
-static const struct spdk_json_object_decoder rpc_poweraid_raid_get_info_decoders[] = {
+static const struct spdk_json_object_decoder rpc_bdev_poweraid_raid_get_info_decoders_manual[] = {
 	{"name", offsetof(struct rpc_poweraid_raid_get_info, name), spdk_json_decode_string},
 };
 
@@ -337,8 +337,8 @@ rpc_bdev_poweraid_raid_get_info(struct spdk_jsonrpc_request *request,
 	struct spdk_json_write_ctx *w;
 	uint8_t i;
 
-	if (spdk_json_decode_object(params, rpc_poweraid_raid_get_info_decoders,
-				    SPDK_COUNTOF(rpc_poweraid_raid_get_info_decoders), &req)) {
+	if (spdk_json_decode_object(params, rpc_bdev_poweraid_raid_get_info_decoders_manual,
+				    SPDK_COUNTOF(rpc_bdev_poweraid_raid_get_info_decoders_manual), &req)) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_PARSE_ERROR,
 						 "spdk_json_decode_object failed");
 		return;
@@ -422,7 +422,7 @@ struct rpc_clear_disk {
 	struct spdk_jsonrpc_request *request;
 };
 
-static const struct spdk_json_object_decoder rpc_clear_disk_decoders[] = {
+static const struct spdk_json_object_decoder rpc_bdev_poweraid_raid_clear_disk_decoders_manual[] = {
 	{"bdev", offsetof(struct rpc_clear_disk, bdev), spdk_json_decode_string},
 };
 
@@ -455,8 +455,8 @@ rpc_bdev_poweraid_raid_clear_disk(struct spdk_jsonrpc_request *request,
 		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
 		return;
 	}
-	if (spdk_json_decode_object(params, rpc_clear_disk_decoders,
-				    SPDK_COUNTOF(rpc_clear_disk_decoders), req)) {
+	if (spdk_json_decode_object(params, rpc_bdev_poweraid_raid_clear_disk_decoders_manual,
+				    SPDK_COUNTOF(rpc_bdev_poweraid_raid_clear_disk_decoders_manual), req)) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_PARSE_ERROR,
 						 "spdk_json_decode_object failed");
 		free(req);

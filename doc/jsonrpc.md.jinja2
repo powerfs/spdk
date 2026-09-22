@@ -8464,6 +8464,103 @@ Example response:
 }
 ~~~
 
+### bdev_poweraid_raid_get_info {#rpc_bdev_poweraid_raid_get_info}
+
+{{ bdev_poweraid_raid_get_info_description }}
+
+#### Parameters
+
+{{ bdev_poweraid_raid_get_info_params }}
+
+#### Response
+
+{{ bdev_poweraid_raid_get_info_response }}
+
+#### Example
+
+Example request:
+
+{{ example_request("bdev_poweraid_raid_get_info", "-n", "RAID5F0") }}
+
+Example response:
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "name": "RAID5F0",
+    "num_base_bdevs": 5,
+    "level": 5,
+    "state": 3,
+    "online": true,
+    "degraded": false,
+    "degraded2": false,
+    "reconstructing": false,
+    "process_active": false,
+    "base_bdevs": [
+      {"slot": 0, "bdev": "Nvme0n1", "present": true, "process_target": false, "state": 2, "faulted": false, "member_online": true}
+    ]
+  }
+}
+~~~
+
+### bdev_poweraid_raid_clear_disk {#rpc_bdev_poweraid_raid_clear_disk}
+
+{{ bdev_poweraid_raid_clear_disk_description }}
+
+#### Parameters
+
+{{ bdev_poweraid_raid_clear_disk_params }}
+
+#### Response
+
+{{ bdev_poweraid_raid_clear_disk_response }}
+
+#### Example
+
+Example request:
+
+{{ example_request("bdev_poweraid_raid_clear_disk", "-b", "Nvme0n1") }}
+
+Example response:
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": true
+}
+~~~
+
+### bdev_poweraid_raid_replace_base_bdev {#rpc_bdev_poweraid_raid_replace_base_bdev}
+
+{{ bdev_poweraid_raid_replace_base_bdev_description }}
+
+#### Parameters
+
+{{ bdev_poweraid_raid_replace_base_bdev_params }}
+
+#### Response
+
+{{ bdev_poweraid_raid_replace_base_bdev_response }}
+
+#### Example
+
+Example request:
+
+{{ example_request("bdev_poweraid_raid_replace_base_bdev", "-n", "RAID5F0", "-s", "2", "-b", "Nvme2n1") }}
+
+Example response:
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": true
+}
+~~~
+
 ## SPLIT {#jsonrpc_components_split}
 
 ### bdev_split_create {#rpc_bdev_split_create}

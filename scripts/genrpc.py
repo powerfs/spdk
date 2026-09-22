@@ -106,6 +106,10 @@ def lint_c_code(schema: Dict[str, Any]) -> None:
         # poweraid RAID5F RPCs use custom struct names (Stage 3c)
         "bdev_poweraid_raid5f_set_merge_delay",
         "bdev_poweraid_raid5f_get_merge_delay",
+        # poweraid RAID common RPCs use custom struct names
+        "bdev_poweraid_raid_replace_base_bdev",
+        "bdev_poweraid_raid_get_info",
+        "bdev_poweraid_raid_clear_disk",
     }
     manual_decoder_names = {f"rpc_{name}_decoders_manual" for name in manual_decoders}
     c_code_methods = dict()
