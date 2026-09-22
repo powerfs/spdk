@@ -28,7 +28,14 @@ spdk_crc32c_update(const void *buf, size_t len, uint32_t crc)
 	 * passed to _mm_crc32_u64 is 8 byte aligned. This can avoid unaligned loads.
 	 */
 	count_pre = ((uint64_t)buf & 7) == 0 ? 0 : 8 - ((uint64_t)buf & 7);
-	count_post = (uint64_t)((uintptr_t)buf + len) & 7;
+	/* len may be shorter than the head bytes needed for alignment
+	 * (e.g. a 4-byte field at an odd address): clamp so the unsigned
+	 * arithmetic below cannot underflow into a huge count_mid.
+	 */
+	if (count_pre > len) {
+		count_pre = len;
+	}
+	count_post = (uint64_t)(len - count_pre) & 7;
 	count_mid = (len - count_pre - count_post) / 8;
 
 	while (count_pre--) {
@@ -67,7 +74,14 @@ spdk_crc32c_update(const void *buf, size_t len, uint32_t crc)
 	 * passed to crc32_cd is 8 byte aligned. This can avoid unaligned loads.
 	 */
 	count_pre = ((uint64_t)buf & 7) == 0 ? 0 : 8 - ((uint64_t)buf & 7);
-	count_post = (uint64_t)(buf + len) & 7;
+	/* len may be shorter than the head bytes needed for alignment
+	 * (e.g. a 4-byte field at an odd address): clamp so the unsigned
+	 * arithmetic below cannot underflow into a huge count_mid.
+	 */
+	if (count_pre > len) {
+		count_pre = len;
+	}
+	count_post = (uint64_t)(len - count_pre) & 7;
 	count_mid = (len - count_pre - count_post) / 8;
 
 	while (count_pre--) {
