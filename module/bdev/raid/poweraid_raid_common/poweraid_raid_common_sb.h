@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   Superblock v2 扩展：向后兼容 v1（256B 固定），v2 总长 512B（v1 256B + 256B ext）
  *   详见 raid5f-enhanced-design.md 第 3.5 节

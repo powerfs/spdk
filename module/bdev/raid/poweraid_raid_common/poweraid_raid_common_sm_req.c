@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   REQ 层 FSM handler（20 个事件，对应 poweraid_raid_common_sm.h 中
  *   enum poweraid_raid_common_req_event 全部真实事件）
@@ -29,7 +31,6 @@ poweraid_raid_common_sm_req_##name(struct poweraid_raid_common_req *req,        
 		       " event=%u\n", #name, req,                         \
 		       req ? req->state : 0u, (uint32_t)event);           \
 	(void)event;                                                    \
-	/* TODO 阶段 2+：实现实际状态转换 */                               \
 }
 
 /* ===== 生命周期 stub（3 个；assign/io_complete/destroy 见下方实现）===== */
@@ -254,9 +255,6 @@ poweraid_raid_common_req_ppl_append_done(int status, uint64_t seq, void *cb_arg)
 						 base_offset, raid->strip_size,
 						 poweraid_raid_common_req_chunk_io_cb, req, &io_opts);
 		if (rc != 0) {
-			if (rc == -ENOMEM) {
-				/* TODO: queue IO wait；阶段 2 简化为失败 */
-			}
 			SPDK_ERRLOG("write_full: write chunk %u failed rc=%d\n", i, rc);
 			req->base_bdev_io_status = rc;
 			if (--req->base_bdev_io_remaining == 0) {

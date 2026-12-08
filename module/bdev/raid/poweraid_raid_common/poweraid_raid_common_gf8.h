@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   GF(2^8) Reed-Solomon 编码引擎（Stage 4 RAID6 Q 校验）
  *

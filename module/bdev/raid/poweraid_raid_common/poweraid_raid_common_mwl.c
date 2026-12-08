@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   MWL（Mirror Write Log）实现。
  *
@@ -18,7 +20,6 @@
  *   poweraid_raid_common_ppl_hash_*（见 ppl.h 导出）；CRC 计算用同一 spdk_crc32c_update
  *   底层 API，但因 MWL record/super 字段布局与 PPL 不同，本文件定义自己的打包/校验函数。
  *
- *   TODO（后续阶段）：64B 紧凑打包 + 批量 FUA + 环形回卷回收，降低写放大。
  */
 
 #include "spdk/stdinc.h"

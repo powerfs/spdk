@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   RAID6F 降级读 + 重建 strip 恢复实现，详见 poweraid_raid6f_recovery.h。
  *   Stage 4 步骤 7：本文件由 poweraid_raid6f.c 抽出，降级读行为保持不变，

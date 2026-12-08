@@ -1,5 +1,9 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
+ *   Portions derived from SPDK bdev_raid (BSD-3-Clause),
+ *   Copyright (C) 2022 Intel Corporation.
  *
  *   poweraid_raid5f 模块入口：注册到 SPDK bdev_raid 框架
  *   阶段 2 子任务 D：start() 创建 FSM raid 对象 + 桥接 raid_bdev + 触发 CREATE_DSC。
@@ -1059,7 +1063,6 @@ poweraid_raid5f_submit_null_payload_request(struct raid_bdev_io *raid_io)
 		break;
 
 	case SPDK_BDEV_IO_TYPE_UNMAP:
-		/* TODO 阶段 4：TRIM 支持 */
 		SPDK_WARNLOG("poweraid_raid5f: UNMAP not yet supported\n");
 		raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
 		break;

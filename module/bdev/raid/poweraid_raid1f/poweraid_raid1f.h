@@ -1,5 +1,9 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
+ *   Portions derived from SPDK bdev_raid (BSD-3-Clause),
+ *   Copyright (C) 2022 Intel Corporation.
  *
  *   poweraid RAID1F —— 带 MWL（Mirror Write Log）掉电一致性的 N 副本镜像
  *

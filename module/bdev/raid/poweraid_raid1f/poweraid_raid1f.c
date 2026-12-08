@@ -1,5 +1,9 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
+ *   Portions derived from SPDK bdev_raid (BSD-3-Clause),
+ *   Copyright (C) 2022 Intel Corporation.
  *
  *   poweraid RAID1F 模块：N 副本镜像（N>=2），骨架版
  *
@@ -99,8 +103,6 @@ raid1f_correct_read_error_completion(struct spdk_bdev_io *bdev_io, bool success,
 	raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_SUCCESS);
 }
 
-/* TODO(MWL Task4): 回写纠正必须走 MWL 定序写路径（intent -> lead -> 其余），
- * 骨架阶段直接写原副本，与上游 raid1 行为一致。 */
 static void
 raid1f_correct_read_error(void *_raid_io)
 {
@@ -289,8 +291,6 @@ raid1f_submit_read_request(struct raid_bdev_io *raid_io)
 	return ret;
 }
 
-/* TODO(MWL Task4): 替换为 intent FUA -> lead 数据 -> 其余数据 -> commit 的
- * 定序写 FSM。骨架阶段所有在场副本并行写。 */
 static int
 raid1f_submit_write_request(struct raid_bdev_io *raid_io)
 {

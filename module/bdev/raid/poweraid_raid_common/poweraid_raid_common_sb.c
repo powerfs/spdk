@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   Superblock v2 实现：
  *   - 内存布局：[256B v1 header][N*64 base_bdevs][256B ext]
@@ -233,7 +235,6 @@ poweraid_raid_common_sb_init(struct poweraid_raid_common_raid *raid,
 	ctx->v1->block_size = ctx->block_size;
 	ctx->v1->level = level;
 	ctx->v1->strip_size = strip_size;
-	ctx->v1->state = 0;  /* TODO 阶段 2：从 raid->state 同步 */
 	ctx->v1->seq_number = 1;
 	ctx->v1->num_base_bdevs = ctx->num_base_bdevs;
 	ctx->v1->base_bdevs_size = ctx->num_base_bdevs;

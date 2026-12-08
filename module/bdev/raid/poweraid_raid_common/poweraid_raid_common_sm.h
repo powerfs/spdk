@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   增强 RAID5F 模块：三层 FSM（RAID / BDEV / REQ）+ 位图状态字
  *   借鉴 XIRaid 反编译架构（leeraid/lee_raid_split/lee_raid_01_xnr_business.c）

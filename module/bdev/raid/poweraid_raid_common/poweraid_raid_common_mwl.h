@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   MWL（Mirror Write Log）—— raid1f 意图日志
  *
@@ -15,7 +17,6 @@
  *     - append = spdk_bdev_write_blocks + spdk_bdev_flush_blocks（等价 FUA，bdev 无关）。
  *     - commit = 更新 super.commit_seq + 写 super slot + FUA。
  *     - slot 0 = super，record slot 从 1 起；满一轮后回收已 commit slot（head 前进或回卷）。
- *   TODO（后续阶段）：64B 紧凑打包 + 批量 FUA，降低写放大。
  *
  *   与 PPL 的关系：CRC/hash 计算复用 PPL 已导出的工具（poweraid_raid_common_ppl_data_hash
  *   与 poweraid_raid_common_ppl_hash_*）；本文件不复制其实现，仅按 MWL 字段布局定义

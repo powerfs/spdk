@@ -1,5 +1,7 @@
 /*   SPDX-License-Identifier: BSD-3-Clause
- *   Copyright (c) 2026 poweraid. All rights reserved.
+ *   Copyright (c) 2026 wuxi pantuo tech Inc. All rights reserved.
+ *   PowerAID智能 RAID 存储管理系统 V1.0
+ *   Author: jjh
  *
  *   BDEV 层 FSM handler（25 个事件，对应 poweraid_raid_common_sm.h 中
  *   enum poweraid_raid_common_bdev_event 全部真实事件）
@@ -27,7 +29,6 @@ poweraid_raid_common_sm_bdev_##name(struct poweraid_raid_common_bdev *bdev,     
 		       " event=%u\n", #name, bdev,                       \
 		       bdev ? bdev->state : 0ULL, (uint32_t)event);      \
 	(void)event;                                                    \
-	/* TODO 阶段 2+：实现实际状态转换 */                               \
 }
 
 /* ===== 生命周期 stub（8 个；open 见下方实现）===== */
