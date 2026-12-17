@@ -23,6 +23,7 @@
 #include "../poweraid_raid_common/poweraid_raid_common_merge.h"
 #include "../poweraid_raid_common/poweraid_raid_common_rebuild.h"
 #include "../poweraid_raid_common/poweraid_raid_common_gf8.h"
+#include "../poweraid_raid_common/poweraid_raid_common_unmap.h"
 
 SPDK_LOG_REGISTER_COMPONENT(poweraid_raid5f)
 
@@ -1049,10 +1050,10 @@ poweraid_raid5f_submit_process_request(struct raid_bdev_process_request *process
 	return poweraid_raid_common_submit_process_request(process_req, raid_ch);
 }
 
-/* ===== FLUSH / UNMAP 处理（阶段 3b）=====
+/* ===== FLUSH / UNMAP 处理（阶段 3b / P1）=====
  * FLUSH：先 drain 合并层 pending entries（写路径自带 FUA/flush barrier，
  *         drain 后数据已在持久存储上），然后完成 flush IO。
- * UNMAP：阶段 4 实现，暂不支持。
+ * UNMAP：不能透传（parity 会失效），翻译为写零，见 poweraid_raid_common_unmap.c。
  */
 static void
 poweraid_raid5f_submit_null_payload_request(struct raid_bdev_io *raid_io)
@@ -1063,8 +1064,7 @@ poweraid_raid5f_submit_null_payload_request(struct raid_bdev_io *raid_io)
 		break;
 
 	case SPDK_BDEV_IO_TYPE_UNMAP:
-		SPDK_WARNLOG("poweraid_raid5f: UNMAP not yet supported\n");
-		raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
+		poweraid_raid_common_unmap_submit(raid_io);
 		break;
 
 	default:

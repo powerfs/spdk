@@ -25,6 +25,7 @@
 #include "../poweraid_raid_common/poweraid_raid_common_merge.h"
 #include "../poweraid_raid_common/poweraid_raid_common_gf8.h"
 #include "../poweraid_raid_common/poweraid_raid_common_rebuild.h"
+#include "../poweraid_raid_common/poweraid_raid_common_unmap.h"
 #include "poweraid_raid6f_recovery.h"
 
 SPDK_LOG_REGISTER_COMPONENT(poweraid_raid6f)
@@ -744,8 +745,7 @@ poweraid_raid6f_submit_null_payload_request(struct raid_bdev_io *raid_io)
 		break;
 
 	case SPDK_BDEV_IO_TYPE_UNMAP:
-		SPDK_WARNLOG("poweraid_raid6f: UNMAP not yet supported\n");
-		raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);
+		poweraid_raid_common_unmap_submit(raid_io);
 		break;
 
 	default:

@@ -30,6 +30,7 @@ C_SRCS += poweraid_raid_common/poweraid_raid_common_sm_dispatch.c \
 	          poweraid_raid_common/poweraid_raid_common_merge.c \
 	          poweraid_raid_common/poweraid_raid_common_rebuild.c \
 	          poweraid_raid_common/poweraid_raid_common_rpc.c \
+	          poweraid_raid_common/poweraid_raid_common_unmap.c \
 	          poweraid_raid_common/poweraid_raid_common_gf8.c
 # GF8 SIMD 路径: 按架构选择
 ifeq ($(shell uname -m),x86_64)
